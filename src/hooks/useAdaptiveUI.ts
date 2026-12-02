@@ -44,6 +44,7 @@ export function useAdaptiveUI() {
   const [quickAccessIds, setQuickAccessIds] = useState<string[]>([]);
   const [relevance, setRelevance] = useState<RelevanceBreakdown[]>([]);
   const [lastPatch, setLastPatch] = useState<MutationPatch | null>(null);
+  const [lastAlgorithmLatencyMs, setLastAlgorithmLatencyMs] = useState<number | null>(null);
   const [lastDomLatencyMs, setLastDomLatencyMs] = useState<number | null>(null);
   const [sensitivity, setSensitivity] = useState<number>(2);
   const [totalClicks, setTotalClicks] = useState<number>(0);
@@ -103,20 +104,31 @@ export function useAdaptiveUI() {
     }
   }, [engine]);
 
-  // Безпечне перемикання режиму: блокується під час активного тесту і скидає часові/просторові рефи
+  // Безпечне перемикання режиму: блокується під час активного тесту, скидає рефи та розриває ланцюжок переходів
   const setMode = useCallback(
     (nextMode: UIMode) => {
       if (activeTaskId !== null) return;
       setModeState(nextMode);
+      engine.breakTransitionSequence();
       lastClickPointRef.current = null;
       lastEnterPerfRef.current = null;
     },
-    [activeTaskId]
+    [activeTaskId, engine]
   );
 
   const startTask = useCallback(
-    (taskId: string) => {
+    (taskId: string, resetEngine = false) => {
       const nowPerf = performance.now();
+      if (resetEngine) {
+        engine.reset();
+        setQuickAccessIds([]);
+        setRelevance([]);
+        setLastPatch(null);
+        setLastAlgorithmLatencyMs(null);
+        setLastDomLatencyMs(null);
+        localStorage.removeItem(STORAGE_ENGINE_KEY);
+      }
+
       taskModeRef.current = mode;
       setActiveTaskId(taskId);
       setCurrentStepIndex(0);
@@ -130,12 +142,14 @@ export function useAdaptiveUI() {
       taskHitsRef.current = 0;
       taskMutationsRef.current = 0;
     },
-    [mode]
+    [engine, mode]
   );
 
   const cancelTask = useCallback(() => {
     setActiveTaskId(null);
     setCurrentStepIndex(0);
+    lastEnterPerfRef.current = null;
+    lastClickPointRef.current = null;
   }, []);
 
   const selectModule = useCallback(
@@ -190,6 +204,8 @@ export function useAdaptiveUI() {
         }
 
         const patch = engine.recordInteraction(moduleId, previousDwellTimeMs);
+        setLastAlgorithmLatencyMs(engine.getLastExecutionLatencyMs());
+
         if (patch) {
           const uiStart = performance.now();
           setLastPatch(patch);
@@ -307,6 +323,7 @@ export function useAdaptiveUI() {
 
   const loadDemoProfile = useCallback(
     (profileId: string) => {
+      if (activeTaskId !== null) return;
       const profile = DEMO_PROFILES.find((p) => p.id === profileId);
       if (!profile) return;
 
@@ -321,11 +338,17 @@ export function useAdaptiveUI() {
       setActiveModuleId(lastId);
       setQuickAccessIds(engine.getQuickAccessItems());
       setRelevance(engine.computeRelevance());
-      if (latestPatch) setLastPatch(latestPatch);
-      setTotalClicks((prev) => prev + profile.sequence.length);
+      setLastPatch(latestPatch);
+      setLastAlgorithmLatencyMs(engine.getLastExecutionLatencyMs());
+      setTotalClicks(0);
+      setAdaptiveClicks(0);
+      setTotalMutations(0);
+      setSessionHits(0);
+      lastEnterPerfRef.current = null;
+      lastClickPointRef.current = null;
       persistEngineState();
     },
-    [engine, persistEngineState]
+    [activeTaskId, engine, persistEngineState]
   );
 
   const updateEngineConfig = useCallback(
@@ -383,6 +406,7 @@ export function useAdaptiveUI() {
     setQuickAccessIds([]);
     setRelevance([]);
     setLastPatch(null);
+    setLastAlgorithmLatencyMs(null);
     setLastDomLatencyMs(null);
     setTotalClicks(0);
     setAdaptiveClicks(0);
@@ -413,6 +437,7 @@ export function useAdaptiveUI() {
     quickAccessIds,
     relevance,
     lastPatch,
+    lastAlgorithmLatencyMs,
     lastDomLatencyMs,
     sensitivity,
     totalClicks,

@@ -1,12 +1,12 @@
 export interface EngineConfig {
-  maxQuickAccessItems: number; // Розмір динамічної панелі (K), наприклад 5
-  decayLambda: number;         // Коефіцієнт часового затухання (λ) за хвилину
-  stepDecay: number;           // Коефіцієнт подієвого затухання (α) за кожен крок
-  maxDwellMs: number;          // Верхній поріг dwell time (мс)
+  maxQuickAccessItems: number;  // Розмір динамічної панелі (K), наприклад 5
+  decayLambda: number;          // Коефіцієнт часового затухання (λ) за хвилину
+  stepDecay: number;            // Коефіцієнт подієвого затухання (α) за кожен крок
+  maxDwellMs: number;           // Верхній поріг dwell time (мс)
   weights: {
-    frequency: number;         // w1
-    dwell: number;             // w2
-    transition: number;        // w3
+    frequency: number;          // w1
+    dwell: number;              // w2
+    transition: number;         // w3
   };
   sensitivityThreshold: number; // Мін. кількість дій між мутаціями (FR-5)
   hysteresisDelta: number;      // Поріг гістерезису (δ) для стабільності (NFR-3)
@@ -14,7 +14,8 @@ export interface EngineConfig {
 
 export interface ElementStats {
   frequency: number;
-  dwellScore: number;
+  dwellScore: number;           // Активний час перебування в модулі
+  passiveDwellScore?: number;   // Накопичена пасивна увага (hover/focus), обмежена зверху
   lastUpdated: number;
 }
 
@@ -24,7 +25,7 @@ export interface MutationPatch {
   nextItems: string[];
   added: string[];
   removed: string[];
-  computeLatencyMs: number; // Повний час циклу адаптації (NFR-1: < 50 мс)
+  computeLatencyMs: number;     // Повний час циклу адаптації (NFR-1: < 50 мс)
   previousActionsSinceMutation?: number;
 }
 
@@ -55,10 +56,17 @@ export const DEFAULT_CONFIG: EngineConfig = {
   hysteresisDelta: 0.06,
 };
 
+const MAX_PASSIVE_SINGLE_BOOST = 0.4;
+const MAX_PASSIVE_TOTAL_SCORE = 0.8;
+
+function finiteOr(value: number, fallback: number): number {
+  return Number.isFinite(value) ? value : fallback;
+}
+
 function sanitizeConfig(config: EngineConfig): EngineConfig {
-  const w1 = Math.max(0, Number.isFinite(config.weights.frequency) ? config.weights.frequency : 0);
-  const w2 = Math.max(0, Number.isFinite(config.weights.dwell) ? config.weights.dwell : 0);
-  const w3 = Math.max(0, Number.isFinite(config.weights.transition) ? config.weights.transition : 0);
+  const w1 = Math.max(0, finiteOr(config.weights.frequency, DEFAULT_CONFIG.weights.frequency));
+  const w2 = Math.max(0, finiteOr(config.weights.dwell, DEFAULT_CONFIG.weights.dwell));
+  const w3 = Math.max(0, finiteOr(config.weights.transition, DEFAULT_CONFIG.weights.transition));
   const weightSum = w1 + w2 + w3;
 
   const normalizedWeights =
@@ -67,13 +75,22 @@ function sanitizeConfig(config: EngineConfig): EngineConfig {
       : { ...DEFAULT_CONFIG.weights };
 
   return {
-    maxQuickAccessItems: Math.max(1, Math.round(config.maxQuickAccessItems)),
-    decayLambda: Math.max(0, config.decayLambda),
-    stepDecay: Math.min(1, Math.max(0.1, config.stepDecay)),
-    maxDwellMs: Math.max(1000, config.maxDwellMs),
+    maxQuickAccessItems: Math.max(
+      1,
+      Math.round(finiteOr(config.maxQuickAccessItems, DEFAULT_CONFIG.maxQuickAccessItems))
+    ),
+    decayLambda: Math.max(0, finiteOr(config.decayLambda, DEFAULT_CONFIG.decayLambda)),
+    stepDecay: Math.min(1, Math.max(0.1, finiteOr(config.stepDecay, DEFAULT_CONFIG.stepDecay))),
+    maxDwellMs: Math.max(1000, finiteOr(config.maxDwellMs, DEFAULT_CONFIG.maxDwellMs)),
     weights: normalizedWeights,
-    sensitivityThreshold: Math.max(1, Math.round(config.sensitivityThreshold)),
-    hysteresisDelta: Math.min(1, Math.max(0, config.hysteresisDelta)),
+    sensitivityThreshold: Math.max(
+      1,
+      Math.round(finiteOr(config.sensitivityThreshold, DEFAULT_CONFIG.sensitivityThreshold))
+    ),
+    hysteresisDelta: Math.min(
+      1,
+      Math.max(0, finiteOr(config.hysteresisDelta, DEFAULT_CONFIG.hysteresisDelta))
+    ),
   };
 }
 
@@ -87,6 +104,7 @@ export class AdaptiveUIEngine {
   private activeQuickAccess: string[] = [];
   private historyStack: MutationPatch[] = [];
   private actionsSinceMutation = 0;
+  private lastExecutionLatencyMs: number | null = null;
 
   constructor(elementIds: string[], config: Partial<EngineConfig> = {}) {
     this.elementIds = elementIds;
@@ -103,19 +121,33 @@ export class AdaptiveUIEngine {
     this.transitionMatrix.clear();
 
     for (const id of this.elementIds) {
-      this.stats.set(id, { frequency: 0, dwellScore: 0, lastUpdated: 0 });
+      this.stats.set(id, {
+        frequency: 0,
+        dwellScore: 0,
+        passiveDwellScore: 0,
+        lastUpdated: 0,
+      });
       this.transitionMatrix.set(id, new Map());
     }
     this.activeQuickAccess = [];
     this.historyStack = [];
     this.currentElementId = null;
     this.actionsSinceMutation = 0;
+    this.lastExecutionLatencyMs = null;
   }
 
   private decay(value: number, lastTimestamp: number, now: number): number {
     if (lastTimestamp === 0 || value === 0) return value;
     const deltaMinutes = Math.max(0, (now - lastTimestamp) / 60_000);
     return value * Math.exp(-this.config.decayLambda * deltaMinutes);
+  }
+
+  /**
+   * Розриває ланцюжок переходів (скидає currentElementId) без втрати накопиченої статистики.
+   * Викликається при перемиканні режимів, щоб уникнути хибних переходів після static-режиму.
+   */
+  public breakTransitionSequence(): void {
+    this.currentElementId = null;
   }
 
   /**
@@ -129,20 +161,18 @@ export class AdaptiveUIEngine {
 
     // 1. Комбіноване часово-подієве затухання для всіх елементів із ненульовою статистикою
     for (const [id, stat] of this.stats.entries()) {
-      if (stat.frequency === 0 && stat.dwellScore === 0) continue;
-      const decayedFreq =
-        this.decay(stat.frequency, stat.lastUpdated, now) * this.config.stepDecay;
-      const decayedDwell =
-        this.decay(stat.dwellScore, stat.lastUpdated, now) * this.config.stepDecay;
+      const passive = stat.passiveDwellScore ?? 0;
+      if (stat.frequency === 0 && stat.dwellScore === 0 && passive === 0) continue;
 
       this.stats.set(id, {
-        frequency: decayedFreq,
-        dwellScore: decayedDwell,
+        frequency: this.decay(stat.frequency, stat.lastUpdated, now) * this.config.stepDecay,
+        dwellScore: this.decay(stat.dwellScore, stat.lastUpdated, now) * this.config.stepDecay,
+        passiveDwellScore: this.decay(passive, stat.lastUpdated, now) * this.config.stepDecay,
         lastUpdated: now,
       });
     }
 
-    // 2. Зараховуємо dwell time попередньому модулю
+    // 2. Зараховуємо dwell time ПОПЕРЕДНЬОМУ модулю, у якому користувач реально перебував
     if (this.currentElementId && this.stats.has(this.currentElementId) && previousDwellTimeMs > 0) {
       const prevStat = this.stats.get(this.currentElementId)!;
       const normalizedDwell = Math.min(
@@ -150,7 +180,7 @@ export class AdaptiveUIEngine {
         1
       );
       this.stats.set(this.currentElementId, {
-        frequency: prevStat.frequency,
+        ...prevStat,
         dwellScore: prevStat.dwellScore + normalizedDwell,
         lastUpdated: now,
       });
@@ -159,8 +189,8 @@ export class AdaptiveUIEngine {
     // 3. Збільшуємо частоту для нового обраного модуля
     const targetStat = this.stats.get(elementId)!;
     this.stats.set(elementId, {
+      ...targetStat,
       frequency: targetStat.frequency + 1,
-      dwellScore: targetStat.dwellScore,
       lastUpdated: now,
     });
 
@@ -177,14 +207,18 @@ export class AdaptiveUIEngine {
 
     // 5. Перевірка порогу чутливості (FR-5)
     if (this.actionsSinceMutation < this.config.sensitivityThreshold) {
+      this.lastExecutionLatencyMs = Number((performance.now() - t0).toFixed(3));
       return null;
     }
 
-    return this.evaluateMutation(now, t0);
+    const patch = this.evaluateMutation(now, t0);
+    this.lastExecutionLatencyMs = Number((performance.now() - t0).toFixed(3));
+    return patch;
   }
 
   /**
    * Фіксація пасивної уваги (hover / focus-blur >= 300 мс) для вимоги FR-1.
+   * Зберігається в окремому полі passiveDwellScore з верхньою межею MAX_PASSIVE_TOTAL_SCORE.
    */
   public recordAttentionSignal(elementId: string, durationMs: number): void {
     if (!this.stats.has(elementId) || durationMs < 300) return;
@@ -193,11 +227,22 @@ export class AdaptiveUIEngine {
     const currentStat = this.stats.get(elementId)!;
     const decayedFreq = this.decay(currentStat.frequency, currentStat.lastUpdated, now);
     const decayedDwell = this.decay(currentStat.dwellScore, currentStat.lastUpdated, now);
-    const attentionBoost = Math.min(durationMs / this.config.maxDwellMs, 0.4);
+    const decayedPassive = this.decay(
+      currentStat.passiveDwellScore ?? 0,
+      currentStat.lastUpdated,
+      now
+    );
+
+    const attentionBoost = Math.min(
+      durationMs / this.config.maxDwellMs,
+      MAX_PASSIVE_SINGLE_BOOST
+    );
+    const nextPassive = Math.min(decayedPassive + attentionBoost, MAX_PASSIVE_TOTAL_SCORE);
 
     this.stats.set(elementId, {
       frequency: decayedFreq,
-      dwellScore: decayedDwell + attentionBoost,
+      dwellScore: decayedDwell,
+      passiveDwellScore: nextPassive,
       lastUpdated: now,
     });
   }
@@ -205,10 +250,12 @@ export class AdaptiveUIEngine {
   public computeRelevance(now = Date.now()): RelevanceBreakdown[] {
     const decayedStats = this.elementIds.map((id) => {
       const s = this.stats.get(id)!;
+      const activeDwell = this.decay(s.dwellScore, s.lastUpdated, now);
+      const passiveDwell = this.decay(s.passiveDwellScore ?? 0, s.lastUpdated, now);
       return {
         id,
         freq: this.decay(s.frequency, s.lastUpdated, now),
-        dwell: this.decay(s.dwellScore, s.lastUpdated, now),
+        dwell: activeDwell + passiveDwell,
       };
     });
 
@@ -331,6 +378,10 @@ export class AdaptiveUIEngine {
     return this.currentElementId;
   }
 
+  public getLastExecutionLatencyMs(): number | null {
+    return this.lastExecutionLatencyMs;
+  }
+
   public getQuickAccessItems(): string[] {
     return [...this.activeQuickAccess];
   }
@@ -367,7 +418,14 @@ export class AdaptiveUIEngine {
   public importState(snapshot: EngineSnapshot): void {
     this.initState();
     snapshot.stats.forEach(([id, stat]) => {
-      if (this.stats.has(id)) this.stats.set(id, stat);
+      if (this.stats.has(id)) {
+        this.stats.set(id, {
+          frequency: finiteOr(stat.frequency, 0),
+          dwellScore: finiteOr(stat.dwellScore, 0),
+          passiveDwellScore: finiteOr(stat.passiveDwellScore ?? 0, 0),
+          lastUpdated: finiteOr(stat.lastUpdated, 0),
+        });
+      }
     });
     snapshot.transitions.forEach(([fromId, entries]) => {
       const row = this.transitionMatrix.get(fromId);
@@ -379,7 +437,7 @@ export class AdaptiveUIEngine {
     this.activeQuickAccess = snapshot.activeQuickAccess.filter((id) =>
       this.stats.has(id)
     );
-    this.actionsSinceMutation = snapshot.actionsSinceMutation ?? 0;
+    this.actionsSinceMutation = finiteOr(snapshot.actionsSinceMutation ?? 0, 0);
     this.historyStack = Array.isArray(snapshot.historyStack)
       ? snapshot.historyStack
       : [];

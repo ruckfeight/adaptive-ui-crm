@@ -88,7 +88,7 @@ export function calculateFittsSample(
 export function calculateSUS(answers: number[]): number {
   if (
     answers.length !== 10 ||
-    answers.some((score) => !Number.isFinite(score) || score < 1 || score > 5)
+    answers.some((score) => !Number.isInteger(score) || score < 1 || score > 5)
   ) {
     return 0;
   }
@@ -121,7 +121,8 @@ function avgNullable(nums: number[]): number | null {
 }
 
 function escapeCsvField(value: string): string {
-  const escaped = value.replace(/"/g, '""');
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  const escaped = safe.replace(/"/g, '""');
   return /[;"\r\n]/.test(escaped) ? `"${escaped}"` : escaped;
 }
 

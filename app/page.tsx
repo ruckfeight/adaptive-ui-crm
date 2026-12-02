@@ -44,6 +44,7 @@ export default function HomePage() {
     getMatrixSnapshot,
     passiveStats,
     recordPassiveAttention,
+    lastAlgorithmLatencyMs,
   } = useAdaptiveUI();
 
   const activeModule = CRM_MODULES.find((m) => m.id === activeModuleId)!;
@@ -65,7 +66,7 @@ export default function HomePage() {
         totalMutations={totalMutations}
         sessionHitRatePct={sessionHitRatePct}
         completedRunsCount={completedRuns.length}
-        computeLatencyMs={lastPatch?.computeLatencyMs ?? null}
+        computeLatencyMs={lastAlgorithmLatencyMs ?? lastPatch?.computeLatencyMs ?? null}
         domLatencyMs={lastDomLatencyMs}
         onRollback={rollback}
         onReset={reset}

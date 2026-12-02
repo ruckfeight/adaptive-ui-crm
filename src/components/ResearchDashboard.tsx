@@ -16,6 +16,7 @@ interface ResearchDashboardProps {
   completedRuns: TaskRunResult[];
   susResults: SusResult[];
   lastPatch: MutationPatch | null;
+  lastAlgorithmLatencyMs: number | null;
   lastDomLatencyMs: number | null;
   engineConfig: EngineConfig;
   matrixSnapshot: Record<string, Record<string, number>>;
@@ -49,15 +50,20 @@ function getModuleTitle(id: string): string {
   return CRM_MODULES.find((m) => m.id === id)?.title ?? id;
 }
 
-function average(nums: number[]): number {
-  if (nums.length === 0) return 0;
+function averageNullable(nums: number[]): number | null {
+  if (nums.length === 0) return null;
   return nums.reduce((acc, v) => acc + v, 0) / nums.length;
+}
+
+function fmt(val: number | null, digits = 2, suffix = ''): string {
+  return val === null ? '—' : `${val.toFixed(digits)}${suffix}`;
 }
 
 export function ResearchDashboard({
   completedRuns,
   susResults,
   lastPatch,
+  lastAlgorithmLatencyMs,
   lastDomLatencyMs,
   engineConfig,
   matrixSnapshot,
@@ -68,49 +74,68 @@ export function ResearchDashboard({
   onClearData,
 }: ResearchDashboardProps) {
   const [susMode, setSusMode] = useState<UIMode>('adaptive');
-  const [susAnswers, setSusAnswers] = useState<number[]>(Array(10).fill(3));
+  const [susAnswers, setSusAnswers] = useState<Array<number | null>>(
+    Array(10).fill(null)
+  );
   const [susSavedMsg, setSusSavedMsg] = useState<string | null>(null);
 
   const staticRuns = completedRuns.filter((r) => r.mode === 'static');
   const adaptiveRuns = completedRuns.filter((r) => r.mode === 'adaptive');
 
-  const avgStaticTimeSec = average(staticRuns.map((r) => r.durationMs / 1000));
-  const avgAdaptiveTimeSec = average(adaptiveRuns.map((r) => r.durationMs / 1000));
-
-  const avgStaticIP = average(
-    staticRuns.map((r) => r.avgThroughputBps).filter((v): v is number => v !== null)
+  const avgStaticTimeSec = averageNullable(
+    staticRuns.map((r) => r.durationMs / 1000)
   );
-  const avgAdaptiveIP = average(
-    adaptiveRuns.map((r) => r.avgThroughputBps).filter((v): v is number => v !== null)
+  const avgAdaptiveTimeSec = averageNullable(
+    adaptiveRuns.map((r) => r.durationMs / 1000)
   );
 
-  const avgStaticErrPct = average(staticRuns.map((r) => r.errorRate * 100));
-  const avgAdaptiveErrPct = average(adaptiveRuns.map((r) => r.errorRate * 100));
+  const avgStaticIP = averageNullable(
+    staticRuns
+      .map((r) => r.avgThroughputBps)
+      .filter((v): v is number => v !== null)
+  );
+  const avgAdaptiveIP = averageNullable(
+    adaptiveRuns
+      .map((r) => r.avgThroughputBps)
+      .filter((v): v is number => v !== null)
+  );
 
-  const avgStaticSus = average(
+  const avgStaticErrPct = averageNullable(
+    staticRuns.map((r) => r.errorRate * 100)
+  );
+  const avgAdaptiveErrPct = averageNullable(
+    adaptiveRuns.map((r) => r.errorRate * 100)
+  );
+
+  const avgStaticSus = averageNullable(
     susResults.filter((s) => s.mode === 'static').map((s) => s.score)
   );
-  const avgAdaptiveSus = average(
+  const avgAdaptiveSus = averageNullable(
     susResults.filter((s) => s.mode === 'adaptive').map((s) => s.score)
   );
 
-  const adaptiveRunsWithHit = adaptiveRuns.filter((r) => r.hitRatePct !== undefined);
-  const avgAdaptiveHitRate = average(
-    adaptiveRunsWithHit.map((r) => r.hitRatePct!)
+  const avgAdaptiveHitRate = averageNullable(
+    adaptiveRuns
+      .map((r) => r.hitRatePct)
+      .filter((v): v is number => v !== undefined)
   );
-  const adaptiveRunsWithMutations = adaptiveRuns.filter(
-    (r) => r.mutationCount !== undefined
-  );
-  const avgAdaptiveMutations = average(
-    adaptiveRunsWithMutations.map((r) => r.mutationCount!)
+  const avgAdaptiveMutations = averageNullable(
+    adaptiveRuns
+      .map((r) => r.mutationCount)
+      .filter((v): v is number => v !== undefined)
   );
 
   const timeImprovementPct =
-    avgStaticTimeSec > 0 && avgAdaptiveTimeSec > 0
+    avgStaticTimeSec !== null &&
+    avgAdaptiveTimeSec !== null &&
+    avgStaticTimeSec > 0
       ? ((avgStaticTimeSec - avgAdaptiveTimeSec) / avgStaticTimeSec) * 100
       : null;
 
-  // Збираємо активні вузли та максимальну вагу для теплової карти матриці M
+  const effectiveAlgoLatencyMs =
+    lastAlgorithmLatencyMs ?? lastPatch?.computeLatencyMs ?? null;
+
+  // Теплова карта матриці M
   const activeNodeSet = new Set<string>();
   let maxMatrixWeight = 0;
 
@@ -123,10 +148,8 @@ export function ResearchDashboard({
       }
     });
   });
-
   const activeNodes = Array.from(activeNodeSet);
 
-  // Допоміжна функція оновлення однієї ваги з автоматичним нормуванням решти
   const handleWeightChange = (
     key: 'frequency' | 'dwell' | 'transition',
     newVal: number
@@ -142,7 +165,10 @@ export function ResearchDashboard({
     const updatedWeights = { ...engineConfig.weights, [key]: clamped };
     if (currentOtherSum > 0) {
       updatedWeights[otherKeys[0]] = Number(
-        ((engineConfig.weights[otherKeys[0]] / currentOtherSum) * remaining).toFixed(2)
+        (
+          (engineConfig.weights[otherKeys[0]] / currentOtherSum) *
+          remaining
+        ).toFixed(2)
       );
       updatedWeights[otherKeys[1]] = Number(
         Math.max(0, 1 - clamped - updatedWeights[otherKeys[0]]).toFixed(2)
@@ -157,14 +183,22 @@ export function ResearchDashboard({
     onUpdateConfig({ weights: updatedWeights });
   };
 
+  const answeredCount = susAnswers.filter((v) => v !== null).length;
+  const allSusAnswered = answeredCount === 10;
+  const currentSusPreview = allSusAnswered
+    ? calculateSUS(susAnswers as number[])
+    : null;
+
   const handleSusSubmit = () => {
-    const score = calculateSUS(susAnswers);
+    if (!allSusAnswered) return;
+    const score = calculateSUS(susAnswers as number[]);
     onSaveSus(susMode, score);
     setSusSavedMsg(
       `Збережено оцінку SUS для режиму «${
         susMode === 'adaptive' ? 'Адаптивний Split UI' : 'Статичний UI'
       }»: ${score} / 100`
     );
+    setSusAnswers(Array(10).fill(null));
   };
 
   const handleExportCSV = () => {
@@ -186,7 +220,7 @@ export function ResearchDashboard({
     const htmlContent = exportReportToHTML(
       completedRuns,
       susResults,
-      lastPatch?.computeLatencyMs ?? null,
+      effectiveAlgoLatencyMs,
       lastDomLatencyMs
     );
     const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8;' });
@@ -198,8 +232,8 @@ export function ResearchDashboard({
     URL.revokeObjectURL(url);
   };
 
-  const maxTimeBar = Math.max(avgStaticTimeSec, avgAdaptiveTimeSec, 1);
-  const maxIpBar = Math.max(avgStaticIP, avgAdaptiveIP, 1);
+  const maxTimeBar = Math.max(avgStaticTimeSec ?? 0, avgAdaptiveTimeSec ?? 0, 1);
+  const maxIpBar = Math.max(avgStaticIP ?? 0, avgAdaptiveIP ?? 0, 1);
 
   return (
     <div className="space-y-6">
@@ -207,7 +241,7 @@ export function ResearchDashboard({
       <div className="flex flex-wrap items-center justify-between gap-4 bg-white border border-slate-200 rounded-xl p-5">
         <div>
           <h2 className="text-lg font-bold text-slate-900">
-            Аналітика експерименту та науковий стенд
+            Аналітика експерименту та науковий стенд (Розділ 4)
           </h2>
           <p className="text-sm text-slate-500">
             Проходжень: Статичний ({staticRuns.length}) • Адаптивний ({adaptiveRuns.length}) • Анкет SUS ({susResults.length})
@@ -219,14 +253,14 @@ export function ResearchDashboard({
             disabled={completedRuns.length === 0}
             className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 transition"
           >
-            Звіт для Word / PDF (.html)
+            📄 Звіт для Word / PDF (.html)
           </button>
           <button
             onClick={handleExportCSV}
             disabled={completedRuns.length === 0}
             className="px-4 py-2 text-sm font-medium rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40 transition"
           >
-            Експорт у CSV (Excel)
+            ⬇ Експорт у CSV (Excel)
           </button>
           <button
             onClick={onClearData}
@@ -241,28 +275,28 @@ export function ResearchDashboard({
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <p className="text-xs text-slate-500 uppercase font-semibold">
-            Час розрахунку алгоритму (NFR-1: &lt; 50 мс)
+            Час виконання алгоритму (NFR-1: &lt; 50 мс)
           </p>
           <p className="text-2xl font-bold text-slate-900 mt-1">
-            {lastPatch ? `${lastPatch.computeLatencyMs} мс` : '—'}
+            {effectiveAlgoLatencyMs !== null ? `${effectiveAlgoLatencyMs} мс` : '—'}
           </p>
           <p className="text-xs text-emerald-700 mt-1">
-            {lastPatch && lastPatch.computeLatencyMs < 50
-              ? '✓ Вимога NFR-1 виконується'
-              : 'Зробіть переходи для заміру'}
+            {effectiveAlgoLatencyMs !== null && effectiveAlgoLatencyMs < 50
+              ? '✓ Повний цикл recordInteraction() у межах норми'
+              : 'Зробіть перехід в адаптивному режимі для заміру'}
           </p>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <p className="text-xs text-slate-500 uppercase font-semibold">
-            Латентність мутації DOM (NFR-1: &lt; 16 мс)
+            Час до наступного кадру UI (rAF, орієнтир &lt; 16 мс)
           </p>
           <p className="text-2xl font-bold text-slate-900 mt-1">
             {lastDomLatencyMs !== null ? `${lastDomLatencyMs} мс` : '—'}
           </p>
           <p className="text-xs text-emerald-700 mt-1">
             {lastDomLatencyMs !== null && lastDomLatencyMs < 16
-              ? '✓ Відповідає частоті 60 кадрів/с'
+              ? '✓ У межах кадру 60 FPS'
               : 'Оновіть панель швидкого доступу'}
           </p>
         </div>
@@ -277,12 +311,12 @@ export function ResearchDashboard({
               : '—'}
           </p>
           <p className="text-xs text-slate-500 mt-1">
-            Потрібно хоча б по 1 проходженню в обох режимах
+            Порівнюйте однакові сценарії в обох режимах
           </p>
         </div>
       </div>
 
-      {/* 3. Науковий стенд: налаштування параметрів математичної моделі */}
+      {/* 3. Науковий стенд: налаштування параметрів моделі */}
       <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -290,7 +324,7 @@ export function ResearchDashboard({
               Стенд налаштування параметрів детермінованої моделі
             </h3>
             <p className="text-xs text-slate-500">
-              Дозволяє експериментально порівнювати вплив вагових коефіцієнтів (w₁ + w₂ + w₃ = 1), гістерезису (δ) та затухання (α).
+              Порівняння базових методів (Baseline 1, Baseline 2) із повною моделлю (w₁ + w₂ + w₃ = 1), гістерезисом (δ) та затуханням (α).
             </p>
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -419,24 +453,28 @@ export function ResearchDashboard({
               <div>
                 <div className="flex justify-between text-xs text-slate-600 mb-1">
                   <span>Статичний UI</span>
-                  <span className="font-semibold">{avgStaticTimeSec.toFixed(2)} с</span>
+                  <span className="font-semibold">{fmt(avgStaticTimeSec, 2, ' с')}</span>
                 </div>
                 <div className="h-3 bg-slate-100 rounded-full overflow-hidden">
                   <div
                     className="h-full bg-slate-500 rounded-full transition-all"
-                    style={{ width: `${(avgStaticTimeSec / maxTimeBar) * 100}%` }}
+                    style={{
+                      width: `${avgStaticTimeSec !== null ? (avgStaticTimeSec / maxTimeBar) * 100 : 0}%`,
+                    }}
                   />
                 </div>
               </div>
               <div>
                 <div className="flex justify-between text-xs text-blue-700 mb-1">
                   <span>Адаптивний Split UI</span>
-                  <span className="font-semibold">{avgAdaptiveTimeSec.toFixed(2)} с</span>
+                  <span className="font-semibold">{fmt(avgAdaptiveTimeSec, 2, ' с')}</span>
                 </div>
                 <div className="h-3 bg-blue-50 rounded-full overflow-hidden">
                   <div
                     className="h-full bg-blue-600 rounded-full transition-all"
-                    style={{ width: `${(avgAdaptiveTimeSec / maxTimeBar) * 100}%` }}
+                    style={{
+                      width: `${avgAdaptiveTimeSec !== null ? (avgAdaptiveTimeSec / maxTimeBar) * 100 : 0}%`,
+                    }}
                   />
                 </div>
               </div>
@@ -445,30 +483,34 @@ export function ResearchDashboard({
 
           <div className="space-y-2">
             <div className="flex justify-between text-xs font-medium text-slate-700">
-              <span>Індекс продуктивності Фіттса IP (більше — краще)</span>
+              <span>Наближена пропускна здатність Фіттса IP (більше — краще)</span>
             </div>
             <div className="space-y-1.5">
               <div>
                 <div className="flex justify-between text-xs text-slate-600 mb-1">
                   <span>Статичний UI</span>
-                  <span className="font-semibold">{avgStaticIP.toFixed(2)} біт/с</span>
+                  <span className="font-semibold">{fmt(avgStaticIP, 2, ' біт/с')}</span>
                 </div>
                 <div className="h-3 bg-slate-100 rounded-full overflow-hidden">
                   <div
                     className="h-full bg-slate-500 rounded-full transition-all"
-                    style={{ width: `${(avgStaticIP / maxIpBar) * 100}%` }}
+                    style={{
+                      width: `${avgStaticIP !== null ? (avgStaticIP / maxIpBar) * 100 : 0}%`,
+                    }}
                   />
                 </div>
               </div>
               <div>
                 <div className="flex justify-between text-xs text-blue-700 mb-1">
                   <span>Адаптивний Split UI</span>
-                  <span className="font-semibold">{avgAdaptiveIP.toFixed(2)} біт/с</span>
+                  <span className="font-semibold">{fmt(avgAdaptiveIP, 2, ' біт/с')}</span>
                 </div>
                 <div className="h-3 bg-blue-50 rounded-full overflow-hidden">
                   <div
                     className="h-full bg-blue-600 rounded-full transition-all"
-                    style={{ width: `${(avgAdaptiveIP / maxIpBar) * 100}%` }}
+                    style={{
+                      width: `${avgAdaptiveIP !== null ? (avgAdaptiveIP / maxIpBar) * 100 : 0}%`,
+                    }}
                   />
                 </div>
               </div>
@@ -479,28 +521,25 @@ export function ResearchDashboard({
             <div className="bg-slate-50 rounded-lg p-3">
               <p className="text-slate-500">Error Rate (Стат. / Адапт.)</p>
               <p className="text-sm font-bold text-slate-900 mt-1">
-                {avgStaticErrPct.toFixed(1)}% / {avgAdaptiveErrPct.toFixed(1)}%
+                {fmt(avgStaticErrPct, 1, '%')} / {fmt(avgAdaptiveErrPct, 1, '%')}
               </p>
             </div>
             <div className="bg-blue-50/70 rounded-lg p-3">
               <p className="text-blue-700">Оцінка SUS (Стат. / Адапт.)</p>
               <p className="text-sm font-bold text-blue-950 mt-1">
-                {avgStaticSus > 0 ? avgStaticSus.toFixed(1) : '—'} /{' '}
-                {avgAdaptiveSus > 0 ? avgAdaptiveSus.toFixed(1) : '—'}
+                {fmt(avgStaticSus, 1)} / {fmt(avgAdaptiveSus, 1)}
               </p>
             </div>
             <div className="bg-emerald-50/70 rounded-lg p-3">
               <p className="text-emerald-700">Hit Rate@5 (Сценарії / Сесія)</p>
               <p className="text-sm font-bold text-emerald-950 mt-1">
-                {adaptiveRunsWithHit.length > 0 ? `${avgAdaptiveHitRate.toFixed(1)}%` : '—'} /{' '}
-                {sessionHitRatePct.toFixed(1)}%
+                {fmt(avgAdaptiveHitRate, 1, '%')} / {sessionHitRatePct.toFixed(1)}%
               </p>
             </div>
             <div className="bg-amber-50/70 rounded-lg p-3">
               <p className="text-amber-800">Стабільність (Мутації: Сцен. / Сесія)</p>
               <p className="text-sm font-bold text-amber-950 mt-1">
-                {adaptiveRunsWithMutations.length > 0 ? avgAdaptiveMutations.toFixed(1) : '—'} /{' '}
-                {totalMutations}
+                {fmt(avgAdaptiveMutations, 1)} / {totalMutations}
               </p>
             </div>
           </div>
@@ -580,7 +619,7 @@ export function ResearchDashboard({
         </section>
       </div>
 
-      {/* 5. Журнал пройдених сценаріїв */}
+      {/* 5. Журнал пройдених сценаріїв (усі 9 стовпців узгоджено 1-в-1) */}
       <section className="bg-white border border-slate-200 rounded-xl p-5">
         <h3 className="text-sm font-semibold text-slate-900 mb-3">
           Журнал експериментальних проходжень
@@ -596,13 +635,13 @@ export function ResearchDashboard({
                 <tr>
                   <th className="py-2 pr-3">Сценарій</th>
                   <th className="py-2 px-2">Режим</th>
-                  <th className="py-2 px-2">Hit@5</th>
-                  <th className="py-2 px-2">Мутації</th>
                   <th className="py-2 px-2">Час (с)</th>
                   <th className="py-2 px-2">Кліки</th>
                   <th className="py-2 px-2">Помилки</th>
                   <th className="py-2 px-2">Фіттс IP</th>
-                  <th className="py-2 pl-2 text-right">Час</th>
+                  <th className="py-2 px-2">Hit@5</th>
+                  <th className="py-2 px-2">Мутації</th>
+                  <th className="py-2 pl-2 text-right">Завершено</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -628,10 +667,14 @@ export function ResearchDashboard({
                     <td className="py-2 px-2">{run.totalClicks}</td>
                     <td className="py-2 px-2">{run.errorClicks}</td>
                     <td className="py-2 px-2 text-blue-700 font-medium">
-                      {run.avgThroughputBps !== null ? `${run.avgThroughputBps.toFixed(2)} біт/с` : '—'}
+                      {run.avgThroughputBps !== null
+                        ? `${run.avgThroughputBps.toFixed(2)} біт/с`
+                        : '—'}
                     </td>
                     <td className="py-2 px-2 text-emerald-700 font-medium">
-                      {run.hitRatePct !== undefined ? `${run.hitRatePct.toFixed(0)}%` : '—'}
+                      {run.hitRatePct !== undefined
+                        ? `${run.hitRatePct.toFixed(0)}%`
+                        : '—'}
                     </td>
                     <td className="py-2 px-2 text-slate-700">
                       {run.mutationCount !== undefined ? run.mutationCount : '—'}
@@ -647,7 +690,7 @@ export function ResearchDashboard({
         )}
       </section>
 
-      {/* 6. Анкета оцінки зручності SUS (Brooke, 1996) */}
+      {/* 6. Анкета оцінки зручності SUS (обов'язкові 10 відповідей) */}
       <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -655,7 +698,7 @@ export function ResearchDashboard({
               Опитувальник System Usability Scale (SUS)
             </h3>
             <p className="text-xs text-slate-500">
-              Оцініть кожне твердження від 1 (категорично не згоден) до 5 (повністю згоден).
+              Оцініть усі 10 тверджень від 1 (категорично не згоден) до 5 (повністю згоден). Заповнено: {answeredCount} / 10.
             </p>
           </div>
           <div className="flex items-center gap-2 text-xs">
@@ -705,10 +748,13 @@ export function ResearchDashboard({
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
           <button
             type="button"
+            disabled={!allSusAnswered}
             onClick={handleSusSubmit}
-            className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition"
+            className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition"
           >
-            Зберегти оцінку SUS (поточний бал: {calculateSUS(susAnswers)})
+            {allSusAnswered && currentSusPreview !== null
+              ? `Зберегти оцінку SUS (бал: ${currentSusPreview})`
+              : `Відповідайте на всі питання (${answeredCount}/10)`}
           </button>
           {susSavedMsg && (
             <span className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-lg">

@@ -48,20 +48,20 @@ export interface ExperimentTask {
 export const EXPERIMENT_TASKS: ExperimentTask[] = [
   {
     id: 'lead-to-invoice',
-    title: 'Сценарій 1: Оформлення нового клієнта',
-    description: 'Типовий ланцюжок менеджера з продажу від заявки до рахунку.',
+    title: 'Сценарій 1: Навігація у процесі ведення нового клієнта',
+    description: 'Послідовний перехід менеджера з продажу від заявки до виставлення рахунку.',
     steps: ['leads', 'clients', 'deals', 'documents', 'invoices'],
   },
   {
     id: 'daily-ops',
-    title: 'Сценарій 2: Щоденний контроль проєктів',
-    description: 'Перевірка поточних задач, дедлайнів та завантаження команди.',
+    title: 'Сценарій 2: Навігація під час контролю проєктів',
+    description: 'Послідовна перевірка панелі даних, задач, проєктів, календаря та команди.',
     steps: ['dashboard', 'tasks', 'projects', 'calendar', 'team'],
   },
   {
     id: 'finance-audit',
-    title: 'Сценарій 3: Фінансова звірка',
-    description: 'Звірка оплат, виставлених рахунків та експорт аналітики.',
+    title: 'Сценарій 3: Навігація під час фінансової звірки',
+    description: 'Послідовний перехід між платежами, рахунками, аналітикою та звітами.',
     steps: ['payments', 'invoices', 'analytics', 'reports'],
   },
 ];

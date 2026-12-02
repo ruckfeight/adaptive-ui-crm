@@ -47,6 +47,8 @@ export default function HomePage() {
     lastAlgorithmLatencyMs,
   } = useAdaptiveUI();
 
+  const [cleanStartTask, setCleanStartTask] = useState<boolean>(false);
+
   const activeModule = CRM_MODULES.find((m) => m.id === activeModuleId)!;
   const activeTask = EXPERIMENT_TASKS.find((t) => t.id === activeTaskId);
   const quickAccessModules = quickAccessIds
@@ -86,6 +88,7 @@ export default function HomePage() {
             onUpdateConfig={updateEngineConfig}
             onSaveSus={saveSusScore}
             onClearData={clearExperimentData}
+            lastAlgorithmLatencyMs={lastAlgorithmLatencyMs}
           />
         </main>
       ) : (
@@ -105,15 +108,21 @@ export default function HomePage() {
                     <h2 className="text-sm font-semibold text-amber-950">
                       Тестові сценарії для експерименту (замір часу, помилок та закону Фіттса)
                     </h2>
-                    <span className="text-xs text-amber-800">
-                      Поточний режим: {mode === 'adaptive' ? 'Адаптивний Split UI' : 'Статичний UI'}
-                    </span>
+                    <label className="flex items-center gap-1.5 text-xs text-amber-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={cleanStartTask}
+                        onChange={(e) => setCleanStartTask(e.target.checked)}
+                        className="accent-amber-600"
+                      />
+                      <span>Чистий старт (скидати профіль перед запуском)</span>
+                    </label>
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {EXPERIMENT_TASKS.map((task) => (
                       <button
                         key={task.id}
-                        onClick={() => startTask(task.id)}
+                        onClick={() => startTask(task.id, cleanStartTask)}
                         className="px-3 py-1.5 text-sm rounded-lg bg-white border border-amber-300 text-amber-950 hover:bg-amber-100 transition font-medium"
                       >
                         ▶ {task.title}

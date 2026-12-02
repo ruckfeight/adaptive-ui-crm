@@ -110,10 +110,11 @@ export function useAdaptiveUI() {
       if (activeTaskId !== null) return;
       setModeState(nextMode);
       engine.breakTransitionSequence();
+      persistEngineState();
       lastClickPointRef.current = null;
       lastEnterPerfRef.current = null;
     },
-    [activeTaskId, engine]
+    [activeTaskId, engine, persistEngineState]
   );
 
   const startTask = useCallback(

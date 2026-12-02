@@ -429,8 +429,16 @@ export class AdaptiveUIEngine {
     });
     snapshot.transitions.forEach(([fromId, entries]) => {
       const row = this.transitionMatrix.get(fromId);
-      if (row) {
-        entries.forEach(([toId, cell]) => row.set(toId, cell));
+      if (row && Array.isArray(entries)) {
+        entries.forEach(([toId, cell]) => {
+          if (this.stats.has(toId) && cell) {
+            const val = finiteOr(cell.value, 0);
+            const updated = finiteOr(cell.updated, 0);
+            if (val > 0) {
+              row.set(toId, { value: val, updated });
+            }
+          }
+        });
       }
     });
     this.currentElementId = snapshot.currentElementId;

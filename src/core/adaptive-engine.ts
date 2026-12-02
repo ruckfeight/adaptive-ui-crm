@@ -1,5 +1,3 @@
-// src/core/adaptive-engine.ts
-
 export interface EngineConfig {
   maxQuickAccessItems: number; // Розмір динамічної панелі (K), наприклад 5
   decayLambda: number;         // Коефіцієнт часового затухання (λ) за хвилину
@@ -26,7 +24,8 @@ export interface MutationPatch {
   nextItems: string[];
   added: string[];
   removed: string[];
-  computeLatencyMs: number; // Перевірка NFR-1 (< 50 мс)
+  computeLatencyMs: number; // Повний час циклу адаптації (NFR-1: < 50 мс)
+  previousActionsSinceMutation?: number;
 }
 
 export interface RelevanceBreakdown {
@@ -43,6 +42,7 @@ export interface EngineSnapshot {
   currentElementId: string | null;
   activeQuickAccess: string[];
   actionsSinceMutation: number;
+  historyStack?: MutationPatch[];
 }
 
 export const DEFAULT_CONFIG: EngineConfig = {
@@ -54,6 +54,28 @@ export const DEFAULT_CONFIG: EngineConfig = {
   sensitivityThreshold: 2,
   hysteresisDelta: 0.06,
 };
+
+function sanitizeConfig(config: EngineConfig): EngineConfig {
+  const w1 = Math.max(0, Number.isFinite(config.weights.frequency) ? config.weights.frequency : 0);
+  const w2 = Math.max(0, Number.isFinite(config.weights.dwell) ? config.weights.dwell : 0);
+  const w3 = Math.max(0, Number.isFinite(config.weights.transition) ? config.weights.transition : 0);
+  const weightSum = w1 + w2 + w3;
+
+  const normalizedWeights =
+    weightSum > 0
+      ? { frequency: w1 / weightSum, dwell: w2 / weightSum, transition: w3 / weightSum }
+      : { ...DEFAULT_CONFIG.weights };
+
+  return {
+    maxQuickAccessItems: Math.max(1, Math.round(config.maxQuickAccessItems)),
+    decayLambda: Math.max(0, config.decayLambda),
+    stepDecay: Math.min(1, Math.max(0.1, config.stepDecay)),
+    maxDwellMs: Math.max(1000, config.maxDwellMs),
+    weights: normalizedWeights,
+    sensitivityThreshold: Math.max(1, Math.round(config.sensitivityThreshold)),
+    hysteresisDelta: Math.min(1, Math.max(0, config.hysteresisDelta)),
+  };
+}
 
 export class AdaptiveUIEngine {
   private elementIds: string[];
@@ -68,7 +90,11 @@ export class AdaptiveUIEngine {
 
   constructor(elementIds: string[], config: Partial<EngineConfig> = {}) {
     this.elementIds = elementIds;
-    this.config = { ...DEFAULT_CONFIG, ...config };
+    this.config = sanitizeConfig({
+      ...DEFAULT_CONFIG,
+      ...config,
+      weights: { ...DEFAULT_CONFIG.weights, ...(config.weights ?? {}) },
+    });
     this.initState();
   }
 
@@ -92,11 +118,16 @@ export class AdaptiveUIEngine {
     return value * Math.exp(-this.config.decayLambda * deltaMinutes);
   }
 
-  public recordInteraction(elementId: string, dwellTimeMs = 0): MutationPatch | null {
+  /**
+   * Реєстрація активного переходу до elementId.
+   * previousDwellTimeMs — час, проведений у попередньому модулі (currentElementId).
+   */
+  public recordInteraction(elementId: string, previousDwellTimeMs = 0): MutationPatch | null {
     if (!this.stats.has(elementId)) return null;
+    const t0 = performance.now();
     const now = Date.now();
 
-    // 1. Комбіноване часово-подієве затухання для всіх елементів
+    // 1. Комбіноване часово-подієве затухання для всіх елементів із ненульовою статистикою
     for (const [id, stat] of this.stats.entries()) {
       if (stat.frequency === 0 && stat.dwellScore === 0) continue;
       const decayedFreq =
@@ -111,17 +142,29 @@ export class AdaptiveUIEngine {
       });
     }
 
-    // 2. Додаємо вагу поточної взаємодії
-    const currentStat = this.stats.get(elementId)!;
-    const normalizedDwell = Math.min(dwellTimeMs / this.config.maxDwellMs, 1);
+    // 2. Зараховуємо dwell time попередньому модулю
+    if (this.currentElementId && this.stats.has(this.currentElementId) && previousDwellTimeMs > 0) {
+      const prevStat = this.stats.get(this.currentElementId)!;
+      const normalizedDwell = Math.min(
+        Math.max(0, previousDwellTimeMs) / this.config.maxDwellMs,
+        1
+      );
+      this.stats.set(this.currentElementId, {
+        frequency: prevStat.frequency,
+        dwellScore: prevStat.dwellScore + normalizedDwell,
+        lastUpdated: now,
+      });
+    }
 
+    // 3. Збільшуємо частоту для нового обраного модуля
+    const targetStat = this.stats.get(elementId)!;
     this.stats.set(elementId, {
-      frequency: currentStat.frequency + 1,
-      dwellScore: currentStat.dwellScore + normalizedDwell,
+      frequency: targetStat.frequency + 1,
+      dwellScore: targetStat.dwellScore,
       lastUpdated: now,
     });
 
-    // 3. Оновлення матриці переходів M[prev][curr] (FR-2)
+    // 4. Оновлення матриці переходів M[prev][curr] із часовим затуханням (FR-2)
     if (this.currentElementId && this.currentElementId !== elementId) {
       const row = this.transitionMatrix.get(this.currentElementId)!;
       const cell = row.get(elementId);
@@ -132,17 +175,16 @@ export class AdaptiveUIEngine {
     this.currentElementId = elementId;
     this.actionsSinceMutation += 1;
 
-    // 4. Перевірка порогу чутливості (FR-5)
+    // 5. Перевірка порогу чутливості (FR-5)
     if (this.actionsSinceMutation < this.config.sensitivityThreshold) {
       return null;
     }
 
-    return this.evaluateMutation(now);
+    return this.evaluateMutation(now, t0);
   }
 
   /**
-   * Фіксація пасивної уваги (hover / focus-blur) для закриття вимоги FR-1.
-   * Оновлює лише показник dwellScore, не накручуючи частоту кліків.
+   * Фіксація пасивної уваги (hover / focus-blur >= 300 мс) для вимоги FR-1.
    */
   public recordAttentionSignal(elementId: string, durationMs: number): void {
     if (!this.stats.has(elementId) || durationMs < 300) return;
@@ -151,8 +193,6 @@ export class AdaptiveUIEngine {
     const currentStat = this.stats.get(elementId)!;
     const decayedFreq = this.decay(currentStat.frequency, currentStat.lastUpdated, now);
     const decayedDwell = this.decay(currentStat.dwellScore, currentStat.lastUpdated, now);
-
-    // Обмежуємо внесок одного наведення/фокусу до 0.4, щоб він доповнював, а не перебивав кліки
     const attentionBoost = Math.min(durationMs / this.config.maxDwellMs, 0.4);
 
     this.stats.set(elementId, {
@@ -175,7 +215,6 @@ export class AdaptiveUIEngine {
     const maxFreq = Math.max(...decayedStats.map((s) => s.freq), 1e-6);
     const maxDwell = Math.max(...decayedStats.map((s) => s.dwell), 1e-6);
 
-    // Обчислення ймовірностей переходів P(i | current)
     const transitionWeights = new Map<string, number>();
     let rowSum = 0;
 
@@ -204,14 +243,13 @@ export class AdaptiveUIEngine {
       .sort((a, b) => b.totalScore - a.totalScore || a.id.localeCompare(b.id));
   }
 
-  private evaluateMutation(now: number): MutationPatch | null {
-    const t0 = performance.now();
+  private evaluateMutation(now: number, startPerfMs: number): MutationPatch | null {
     const ranked = this.computeRelevance(now).filter((item) => item.totalScore > 0);
     const scoreMap = new Map(ranked.map((r) => [r.id, r.totalScore]));
 
     const nextItems = [...this.activeQuickAccess];
 
-    // Початкове заповнення панелі до K елементів
+    // Фаза 1: початкове заповнення панелі до K елементів
     for (const candidate of ranked) {
       if (nextItems.length >= this.config.maxQuickAccessItems) break;
       if (!nextItems.includes(candidate.id)) {
@@ -219,7 +257,7 @@ export class AdaptiveUIEngine {
       }
     }
 
-    // Заміна елементів із перевіркою гістерезису δ (захист від осциляцій)
+    // Фаза 2: точкова заміна з перевіркою гістерезису δ (NFR-3)
     for (const candidate of ranked.slice(0, this.config.maxQuickAccessItems)) {
       if (nextItems.includes(candidate.id)) continue;
 
@@ -241,7 +279,7 @@ export class AdaptiveUIEngine {
 
     const added = nextItems.filter((id) => !this.activeQuickAccess.includes(id));
     const removed = this.activeQuickAccess.filter((id) => !nextItems.includes(id));
-    const computeLatencyMs = Number((performance.now() - t0).toFixed(3));
+    const computeLatencyMs = Number((performance.now() - startPerfMs).toFixed(3));
 
     if (added.length === 0 && removed.length === 0) {
       return null;
@@ -254,6 +292,7 @@ export class AdaptiveUIEngine {
       added,
       removed,
       computeLatencyMs,
+      previousActionsSinceMutation: this.actionsSinceMutation,
     };
 
     this.activeQuickAccess = nextItems;
@@ -263,22 +302,33 @@ export class AdaptiveUIEngine {
     return patch;
   }
 
-  // Миттєвий відкат останньої мутації (FR-4)
   public rollback(): string[] {
     const lastPatch = this.historyStack.pop();
     if (lastPatch) {
       this.activeQuickAccess = [...lastPatch.previousItems];
+      this.actionsSinceMutation = lastPatch.previousActionsSinceMutation ?? 0;
     }
     return this.activeQuickAccess;
   }
 
-  // Повне скидання до еталонного стану (FR-4)
   public reset(): void {
     this.initState();
   }
 
   public updateConfig(partial: Partial<EngineConfig>): void {
-    this.config = { ...this.config, ...partial };
+    this.config = sanitizeConfig({
+      ...this.config,
+      ...partial,
+      weights: { ...this.config.weights, ...(partial.weights ?? {}) },
+    });
+  }
+
+  public getConfig(): EngineConfig {
+    return { ...this.config, weights: { ...this.config.weights } };
+  }
+
+  public getCurrentElementId(): string | null {
+    return this.currentElementId;
   }
 
   public getQuickAccessItems(): string[] {
@@ -298,14 +348,6 @@ export class AdaptiveUIEngine {
     return snapshot;
   }
 
-  public getConfig(): EngineConfig {
-    return { ...this.config, weights: { ...this.config.weights } };
-  }
-
-  public getCurrentElementId(): string | null {
-    return this.currentElementId;
-  }
-
   public exportState(): EngineSnapshot {
     const transitions: EngineSnapshot['transitions'] = [];
     this.transitionMatrix.forEach((row, fromId) => {
@@ -318,6 +360,7 @@ export class AdaptiveUIEngine {
       currentElementId: this.currentElementId,
       activeQuickAccess: [...this.activeQuickAccess],
       actionsSinceMutation: this.actionsSinceMutation,
+      historyStack: this.historyStack.slice(-20),
     };
   }
 
@@ -337,5 +380,8 @@ export class AdaptiveUIEngine {
       this.stats.has(id)
     );
     this.actionsSinceMutation = snapshot.actionsSinceMutation ?? 0;
+    this.historyStack = Array.isArray(snapshot.historyStack)
+      ? snapshot.historyStack
+      : [];
   }
 }

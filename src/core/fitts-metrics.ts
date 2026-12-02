@@ -4,36 +4,45 @@ export interface ClickPoint {
   x: number;
   y: number;
   timestamp: number;
+  mode?: ExperimentMode;
 }
 
 export interface FittsSample {
   timestamp: number;
   elementId: string;
   mode: ExperimentMode;
-  distancePx: number;       // A — відстань руху курсора (px)
-  targetWidthPx: number;    // W — ефективний розмір цілі (px)
-  movementTimeMs: number;   // MT — час переміщення (мс)
+  distancePx: number;        // A — евклідова відстань між кліками (px)
+  targetWidthPx: number;     // W — консервативна ширина цілі: min(width, height) (px)
+  movementTimeMs: number;    // Операціоналізоване наближення MT (інтервал між кліками, мс)
   indexOfDifficulty: number; // ID = log2(A / W + 1)
-  throughputBps: number;    // IP = ID / MT (біт/с)
+  throughputBps: number;     // IP = ID / MT_sec (біт/с)
 }
 
 export interface TaskRunResult {
   id: string;
   taskTitle: string;
   mode: ExperimentMode;
-  durationMs: number;        // T_task — час виконання завдання (мс)
-  totalClicks: number;       // Загальна кількість кліків
-  errorClicks: number;       // Кількість помилкових (зайвих) кліків
-  errorRate: number;         // Частка помилок (0..1)
-  avgMovementTimeMs: number; // Середній MT
-  avgThroughputBps: number;  // Середній IP (біт/с)
-  hitRatePct?: number;       // Hit Rate@K — частка переходів, де модуль уже був на панелі (%)
-  mutationCount?: number;    // Кількість перебудов (мутацій) панелі за сценарій
+  durationMs: number;               // T_task — час виконання завдання (мс)
+  totalClicks: number;              // Загальна кількість кліків
+  errorClicks: number;              // Кількість помилкових (коригувальних) кліків
+  errorRate: number;                // Частка помилкових кліків (0..1)
+  avgMovementTimeMs: number | null; // Середній інтервал між кліками (набл. MT, мс)
+  avgThroughputBps: number | null;  // Середній IP (біт/с) або null, якщо немає замірів
+  fittsSampleCount?: number;        // Кількість валідних Фіттс-замірів
+  hitRatePct?: number;              // Hit Rate@K — частка переходів із панелі (%)
+  mutationCount?: number;           // Кількість перебудов (мутацій) панелі за сценарій
+  completedAt: string;
+}
+
+export interface ExportSusItem {
+  mode: ExperimentMode;
+  score: number;
   completedAt: string;
 }
 
 /**
- * Розрахунок метрик закону Фіттса між попереднім та поточним кліком
+ * Розрахунок наближених метрик закону Фіттса між двома послідовними кліками
+ * (інтервал між кліками використовується як операціоналізоване наближення MT).
  */
 export function calculateFittsSample(
   prev: ClickPoint,
@@ -42,8 +51,11 @@ export function calculateFittsSample(
   elementId: string,
   mode: ExperimentMode
 ): FittsSample | null {
+  if (prev.mode && curr.mode && prev.mode !== curr.mode) {
+    return null;
+  }
+
   const movementTimeMs = curr.timestamp - prev.timestamp;
-  // Відсікаємо занадто довгі паузи (> 15 с) або миттєві подвійні кліки (< 50 мс)
   if (movementTimeMs < 50 || movementTimeMs > 15_000) {
     return null;
   }
@@ -52,9 +64,7 @@ export function calculateFittsSample(
   const dy = curr.y - prev.y;
   const distancePx = Math.hypot(dx, dy);
 
-  // Беремо меншу сторону кнопки як консервативну ширину цілі (W)
   const targetWidthPx = Math.max(Math.min(targetRect.width, targetRect.height), 1);
-
   const indexOfDifficulty = Math.log2(distancePx / targetWidthPx + 1);
   const movementTimeSec = movementTimeMs / 1000;
   const throughputBps = indexOfDifficulty / movementTimeSec;
@@ -72,15 +82,20 @@ export function calculateFittsSample(
 }
 
 /**
- * Розрахунок балу System Usability Scale (SUS, 0–100) за Brooke (1996)
- * answers: масив із 10 чисел від 1 до 5
+ * Розрахунок балу System Usability Scale (SUS, 0–100) за Brooke (1996).
+ * Очікує масив із 10 чисел у діапазоні [1; 5].
  */
 export function calculateSUS(answers: number[]): number {
-  if (answers.length !== 10) return 0;
+  if (
+    answers.length !== 10 ||
+    answers.some((score) => !Number.isFinite(score) || score < 1 || score > 5)
+  ) {
+    return 0;
+  }
 
   let sum = 0;
   answers.forEach((score, index) => {
-    const isOddQuestion = index % 2 === 0; // Питання 1, 3, 5, 7, 9
+    const isOddQuestion = index % 2 === 0;
     sum += isOddQuestion ? score - 1 : 5 - score;
   });
 
@@ -94,23 +109,33 @@ export const SUS_QUESTIONS: string[] = [
   '4. Мені знадобилася б допомога технічного спеціаліста для роботи з системою.',
   '5. Різні функції цієї системи добре інтегровані між собою.',
   '6. У системі занадто багато неузгодженостей.',
-  '7. Більшість людей зможуть дуже швидко навчитися працювати з цією системою.',
+  '7. Більшість людей зможуть дуже швидко навчитися працювати з системою.',
   '8. Система здалася мені дуже незручною у використанні.',
   '9. Я почувалася впевнено під час роботи з системою.',
   '10. Мені довелося багато чого вивчити, перш ніж я змогла нормально працювати.',
 ];
 
-/**
- * Генерація CSV-рядка для експорту результатів експерименту в Excel / Word
- */
-export interface ExportSusItem {
-  mode: ExperimentMode;
-  score: number;
-  completedAt: string;
+function avgNullable(nums: number[]): number | null {
+  if (nums.length === 0) return null;
+  return nums.reduce((a, b) => a + b, 0) / nums.length;
 }
 
-function avg(nums: number[]): number {
-  return nums.length === 0 ? 0 : nums.reduce((a, b) => a + b, 0) / nums.length;
+function escapeCsvField(value: string): string {
+  const escaped = value.replace(/"/g, '""');
+  return /[;"\r\n]/.test(escaped) ? `"${escaped}"` : escaped;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmt(val: number | null, digits = 2, suffix = ''): string {
+  return val === null ? '—' : `${val.toFixed(digits)}${suffix}`;
 }
 
 /**
@@ -123,20 +148,27 @@ export function exportRunsToCSV(
   const staticRuns = runs.filter((r) => r.mode === 'static');
   const adaptiveRuns = runs.filter((r) => r.mode === 'adaptive');
 
-  const avgStaticSec = avg(staticRuns.map((r) => r.durationMs / 1000));
-  const avgAdaptiveSec = avg(adaptiveRuns.map((r) => r.durationMs / 1000));
+  const avgStaticSec = avgNullable(staticRuns.map((r) => r.durationMs / 1000));
+  const avgAdaptiveSec = avgNullable(adaptiveRuns.map((r) => r.durationMs / 1000));
   const speedupPct =
-    avgStaticSec > 0 && avgAdaptiveSec > 0
-      ? (((avgStaticSec - avgAdaptiveSec) / avgStaticSec) * 100).toFixed(1)
+    avgStaticSec !== null && avgAdaptiveSec !== null && avgStaticSec > 0
+      ? `${(((avgStaticSec - avgAdaptiveSec) / avgStaticSec) * 100).toFixed(1)}%`
       : '—';
 
-  const avgStaticIP = avg(staticRuns.map((r) => r.avgThroughputBps));
-  const avgAdaptiveIP = avg(adaptiveRuns.map((r) => r.avgThroughputBps));
+  const avgStaticIP = avgNullable(
+    staticRuns.map((r) => r.avgThroughputBps).filter((v): v is number => v !== null)
+  );
+  const avgAdaptiveIP = avgNullable(
+    adaptiveRuns.map((r) => r.avgThroughputBps).filter((v): v is number => v !== null)
+  );
 
-  const avgStaticSus = avg(
+  const avgStaticErr = avgNullable(staticRuns.map((r) => r.errorRate * 100));
+  const avgAdaptiveErr = avgNullable(adaptiveRuns.map((r) => r.errorRate * 100));
+
+  const avgStaticSus = avgNullable(
     susResults.filter((s) => s.mode === 'static').map((s) => s.score)
   );
-  const avgAdaptiveSus = avg(
+  const avgAdaptiveSus = avgNullable(
     susResults.filter((s) => s.mode === 'adaptive').map((s) => s.score)
   );
 
@@ -144,9 +176,10 @@ export function exportRunsToCSV(
     'ЗВЕДЕНІ РЕЗУЛЬТАТИ ЕКСПЕРИМЕНТУ',
     'Показник;Статичний UI;Адаптивний Split UI;Різниця / Примітка',
     `Кількість проходжень;${staticRuns.length};${adaptiveRuns.length};—`,
-    `Середній час виконання (с);${avgStaticSec.toFixed(2)};${avgAdaptiveSec.toFixed(2)};Прискорення: ${speedupPct}%`,
-    `Пропускна здатність Фіттса IP (біт/с);${avgStaticIP.toFixed(3)};${avgAdaptiveIP.toFixed(3)};Більше — краще`,
-    `Середній бал SUS (0-100);${avgStaticSus > 0 ? avgStaticSus.toFixed(1) : '—'};${avgAdaptiveSus > 0 ? avgAdaptiveSus.toFixed(1) : '—'};Шкала Джона Брука`,
+    `Середній час виконання (с);${fmt(avgStaticSec)};${fmt(avgAdaptiveSec)};Прискорення: ${speedupPct}`,
+    `Коефіцієнт помилок Error Rate (%);${fmt(avgStaticErr, 1)};${fmt(avgAdaptiveErr, 1)};Менше — краще`,
+    `Пропускна здатність Фіттса IP (набл., біт/с);${fmt(avgStaticIP, 3)};${fmt(avgAdaptiveIP, 3)};Більше — краще`,
+    `Середній бал SUS (0-100);${fmt(avgStaticSus, 1)};${fmt(avgAdaptiveSus, 1)};Шкала Джона Брука`,
     '',
     'ДЕТАЛЬНИЙ ЖУРНАЛ ПРОХОДЖЕНЬ',
     [
@@ -156,25 +189,27 @@ export function exportRunsToCSV(
       'Кліки',
       'Помилки',
       'Error Rate (%)',
-      'Середній MT (мс)',
+      'Інтервал між кліками / набл. MT (мс)',
       'Фіттс IP (біт/с)',
+      'Замірів Фіттса',
       'Hit Rate@5 (%)',
       'Мутацій панелі',
       'Час завершення',
     ].join(';'),
     ...runs.map((r) =>
       [
-        `"${r.taskTitle}"`,
+        escapeCsvField(r.taskTitle),
         r.mode === 'adaptive' ? 'Адаптивний Split UI' : 'Статичний UI',
         (r.durationMs / 1000).toFixed(2),
         r.totalClicks,
         r.errorClicks,
         (r.errorRate * 100).toFixed(1),
-        r.avgMovementTimeMs.toFixed(0),
-        r.avgThroughputBps.toFixed(3),
+        fmt(r.avgMovementTimeMs, 0),
+        fmt(r.avgThroughputBps, 3),
+        r.fittsSampleCount ?? '—',
         r.hitRatePct !== undefined ? r.hitRatePct.toFixed(1) : '—',
         r.mutationCount !== undefined ? r.mutationCount : '—',
-        r.completedAt,
+        escapeCsvField(r.completedAt),
       ].join(';')
     ),
   ];
@@ -194,37 +229,44 @@ export function exportReportToHTML(
   const staticRuns = runs.filter((r) => r.mode === 'static');
   const adaptiveRuns = runs.filter((r) => r.mode === 'adaptive');
 
-  const avgStaticSec = avg(staticRuns.map((r) => r.durationMs / 1000));
-  const avgAdaptiveSec = avg(adaptiveRuns.map((r) => r.durationMs / 1000));
+  const avgStaticSec = avgNullable(staticRuns.map((r) => r.durationMs / 1000));
+  const avgAdaptiveSec = avgNullable(adaptiveRuns.map((r) => r.durationMs / 1000));
   const speedupPct =
-    avgStaticSec > 0 && avgAdaptiveSec > 0
-      ? (((avgStaticSec - avgAdaptiveSec) / avgStaticSec) * 100).toFixed(1)
+    avgStaticSec !== null && avgAdaptiveSec !== null && avgStaticSec > 0
+      ? `${(((avgStaticSec - avgAdaptiveSec) / avgStaticSec) * 100).toFixed(1)}%`
       : '—';
 
-  const avgStaticIP = avg(staticRuns.map((r) => r.avgThroughputBps));
-  const avgAdaptiveIP = avg(adaptiveRuns.map((r) => r.avgThroughputBps));
-  const avgStaticErr = avg(staticRuns.map((r) => r.errorRate * 100));
-  const avgAdaptiveErr = avg(adaptiveRuns.map((r) => r.errorRate * 100));
-  const avgStaticSus = avg(
+  const avgStaticIP = avgNullable(
+    staticRuns.map((r) => r.avgThroughputBps).filter((v): v is number => v !== null)
+  );
+  const avgAdaptiveIP = avgNullable(
+    adaptiveRuns.map((r) => r.avgThroughputBps).filter((v): v is number => v !== null)
+  );
+  const avgStaticErr = avgNullable(staticRuns.map((r) => r.errorRate * 100));
+  const avgAdaptiveErr = avgNullable(adaptiveRuns.map((r) => r.errorRate * 100));
+  const avgStaticSus = avgNullable(
     susResults.filter((s) => s.mode === 'static').map((s) => s.score)
   );
-  const avgAdaptiveSus = avg(
+  const avgAdaptiveSus = avgNullable(
     susResults.filter((s) => s.mode === 'adaptive').map((s) => s.score)
   );
+
+  const totalFittsSamples = runs.reduce((acc, r) => acc + (r.fittsSampleCount ?? 0), 0);
 
   const runRows = runs
     .map(
       (r) => `
       <tr>
-        <td>${r.taskTitle}</td>
+        <td>${escapeHtml(r.taskTitle)}</td>
         <td>${r.mode === 'adaptive' ? 'Адаптивний Split UI' : 'Статичний UI'}</td>
         <td>${(r.durationMs / 1000).toFixed(2)}</td>
         <td>${r.totalClicks}</td>
         <td>${r.errorClicks} (${(r.errorRate * 100).toFixed(1)}%)</td>
-        <td>${r.avgThroughputBps.toFixed(2)}</td>
-        <td>${r.hitRatePct !== undefined ? r.hitRatePct.toFixed(1) + '%' : '—'}</td>
+        <td>${fmt(r.avgThroughputBps, 2)}</td>
+        <td>${r.fittsSampleCount ?? '—'}</td>
+        <td>${r.hitRatePct !== undefined ? `${r.hitRatePct.toFixed(1)}%` : '—'}</td>
         <td>${r.mutationCount !== undefined ? r.mutationCount : '—'}</td>
-        <td>${r.completedAt}</td>
+        <td>${escapeHtml(r.completedAt)}</td>
       </tr>`
     )
     .join('');
@@ -235,65 +277,67 @@ export function exportReportToHTML(
   <meta charset="UTF-8" />
   <title>Звіт експериментального дослідження — Adaptive Split UI</title>
   <style>
-    body { font-family: "Times New Roman", serif; color: #1e293b; max-width: 900px; margin: 32px auto; padding: 0 20px; line-height: 1.5; }
+    body { font-family: "Times New Roman", serif; color: #1e293b; max-width: 960px; margin: 32px auto; padding: 0 20px; line-height: 1.5; }
     h1 { font-size: 22px; margin-bottom: 4px; }
     h2 { font-size: 16px; margin-top: 28px; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; }
     .meta { color: #475569; font-size: 14px; margin-bottom: 20px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }
-    th, td { border: 1px solid #94a3b8; padding: 8px 10px; text-align: left; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+    th, td { border: 1px solid #94a3b8; padding: 7px 9px; text-align: left; }
     th { background: #f1f5f9; font-weight: bold; }
     .highlight { font-weight: bold; color: #1d4ed8; }
+    .note { font-size: 12px; color: #475569; margin-top: 8px; }
     @media print { .no-print { display: none; } }
   </style>
 </head>
 <body>
   <button class="no-print" onclick="window.print()" style="float:right;padding:8px 14px;cursor:pointer;">Друк / Зберегти PDF</button>
   <h1>Звіт експериментального дослідження Adaptive Split UI</h1>
-  <p class="meta">Дата формування: ${new Date().toLocaleString('uk-UA')} • Проходжень: ${runs.length} • Оцінок SUS: ${susResults.length}</p>
+  <p class="meta">Дата формування: ${escapeHtml(new Date().toLocaleString('uk-UA'))} • Проходжень: ${runs.length} • Валідних замірів Фіттса: ${totalFittsSamples} • Оцінок SUS: ${susResults.length}</p>
 
   <h2>1. Порівняльна таблиця ефективності (Статичний vs Адаптивний UI)</h2>
   <table>
     <thead>
       <tr>
         <th>Метрика ефективності</th>
-        <th>Статичний UI</th>
-        <th>Адаптивний Split UI</th>
+        <th>Статичний UI (n=${staticRuns.length})</th>
+        <th>Адаптивний Split UI (n=${adaptiveRuns.length})</th>
         <th>Зміна / Статус</th>
       </tr>
     </thead>
     <tbody>
       <tr>
         <td>Середній час виконання завдання (T<sub>task</sub>), с</td>
-        <td>${avgStaticSec.toFixed(2)}</td>
-        <td class="highlight">${avgAdaptiveSec.toFixed(2)}</td>
-        <td>Прискорення: ${speedupPct}%</td>
+        <td>${fmt(avgStaticSec)}</td>
+        <td class="highlight">${fmt(avgAdaptiveSec)}</td>
+        <td>Прискорення: ${speedupPct}</td>
       </tr>
       <tr>
-        <td>Пропускна здатність за законом Фіттса (IP), біт/с</td>
-        <td>${avgStaticIP.toFixed(2)}</td>
-        <td class="highlight">${avgAdaptiveIP.toFixed(2)}</td>
-        <td>Більше — краще</td>
+        <td>Пропускна здатність за законом Фіттса (набл. IP), біт/с</td>
+        <td>${fmt(avgStaticIP)}</td>
+        <td class="highlight">${fmt(avgAdaptiveIP)}</td>
+        <td>Середнє індивідуальних IP</td>
       </tr>
       <tr>
-        <td>Коефіцієнт помилок (Error Rate), %</td>
-        <td>${avgStaticErr.toFixed(1)}%</td>
-        <td class="highlight">${avgAdaptiveErr.toFixed(1)}%</td>
+        <td>Коефіцієнт помилкових кліків (Error Rate), %</td>
+        <td>${fmt(avgStaticErr, 1, '%')}</td>
+        <td class="highlight">${fmt(avgAdaptiveErr, 1, '%')}</td>
         <td>Менше — краще</td>
       </tr>
       <tr>
         <td>Суб'єктивна оцінка зручності (SUS), балів</td>
-        <td>${avgStaticSus > 0 ? avgStaticSus.toFixed(1) : '—'}</td>
-        <td class="highlight">${avgAdaptiveSus > 0 ? avgAdaptiveSus.toFixed(1) : '—'}</td>
+        <td>${fmt(avgStaticSus, 1)}</td>
+        <td class="highlight">${fmt(avgAdaptiveSus, 1)}</td>
         <td>Шкала 0–100</td>
       </tr>
       <tr>
-        <td>Швидкодія ядра / мутація DOM (NFR-1), мс</td>
+        <td>Час циклу алгоритму / оновлення кадру UI (NFR-1), мс</td>
         <td>—</td>
         <td>${computeLatencyMs ?? '—'} мс / ${domLatencyMs ?? '—'} мс</td>
         <td>Норма: &lt; 50 мс / &lt; 16 мс</td>
       </tr>
     </tbody>
   </table>
+  <p class="note">Примітка: показник Фіттса IP розраховується на основі інтервалу між послідовними кліками (наближена оцінка MT) та консервативної ширини цілі W = min(width, height).</p>
 
   <h2>2. Детальний журнал проходжень</h2>
   <table>
@@ -304,13 +348,15 @@ export function exportReportToHTML(
         <th>Час (с)</th>
         <th>Кліки</th>
         <th>Помилки</th>
-        <th>Фіттс IP (біт/с)</th>
-        <th>Hit@5 (%)</th><th>Мутації</th>
+        <th>Фіттс IP</th>
+        <th>Замірів</th>
+        <th>Hit@5</th>
+        <th>Мутації</th>
         <th>Час завершення</th>
       </tr>
     </thead>
     <tbody>
-      ${runRows || '<tr><td colspan="7">Немає даних</td></tr>'}
+      ${runRows || '<tr><td colspan="10">Немає даних</td></tr>'}
     </tbody>
   </table>
 </body>

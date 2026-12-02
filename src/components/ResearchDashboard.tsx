@@ -77,8 +77,12 @@ export function ResearchDashboard({
   const avgStaticTimeSec = average(staticRuns.map((r) => r.durationMs / 1000));
   const avgAdaptiveTimeSec = average(adaptiveRuns.map((r) => r.durationMs / 1000));
 
-  const avgStaticIP = average(staticRuns.map((r) => r.avgThroughputBps));
-  const avgAdaptiveIP = average(adaptiveRuns.map((r) => r.avgThroughputBps));
+  const avgStaticIP = average(
+    staticRuns.map((r) => r.avgThroughputBps).filter((v): v is number => v !== null)
+  );
+  const avgAdaptiveIP = average(
+    adaptiveRuns.map((r) => r.avgThroughputBps).filter((v): v is number => v !== null)
+  );
 
   const avgStaticErrPct = average(staticRuns.map((r) => r.errorRate * 100));
   const avgAdaptiveErrPct = average(adaptiveRuns.map((r) => r.errorRate * 100));
@@ -624,7 +628,7 @@ export function ResearchDashboard({
                     <td className="py-2 px-2">{run.totalClicks}</td>
                     <td className="py-2 px-2">{run.errorClicks}</td>
                     <td className="py-2 px-2 text-blue-700 font-medium">
-                      {run.avgThroughputBps.toFixed(2)} біт/с
+                      {run.avgThroughputBps !== null ? `${run.avgThroughputBps.toFixed(2)} біт/с` : '—'}
                     </td>
                     <td className="py-2 px-2 text-emerald-700 font-medium">
                       {run.hitRatePct !== undefined ? `${run.hitRatePct.toFixed(0)}%` : '—'}

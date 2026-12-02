@@ -126,7 +126,7 @@ export default function HomePage() {
                       <strong>{(lastRunFeedback.durationMs / 1000).toFixed(2)} с</strong>, кліків:{' '}
                       <strong>{lastRunFeedback.totalClicks}</strong>, помилок:{' '}
                       <strong>{lastRunFeedback.errorClicks}</strong>, Фіттс IP:{' '}
-                      <strong>{lastRunFeedback.avgThroughputBps} біт/с</strong>.
+                      <strong>{lastRunFeedback.avgThroughputBps !== null ? `${lastRunFeedback.avgThroughputBps} біт/с` : '—'}</strong>.
                     </p>
                   )}
                 </div>

@@ -39,7 +39,7 @@ export function useAdaptiveUI() {
   const [engineConfig, setEngineConfig] = useState<EngineConfig>(() =>
     engine.getConfig()
   );
-  const [mode, setMode] = useState<UIMode>('adaptive');
+  const [mode, setModeState] = useState<UIMode>('adaptive');
   const [activeModuleId, setActiveModuleId] = useState<string>('dashboard');
   const [quickAccessIds, setQuickAccessIds] = useState<string[]>([]);
   const [relevance, setRelevance] = useState<RelevanceBreakdown[]>([]);
@@ -49,6 +49,7 @@ export function useAdaptiveUI() {
   const [totalClicks, setTotalClicks] = useState<number>(0);
   const [totalMutations, setTotalMutations] = useState<number>(0);
   const [sessionHits, setSessionHits] = useState<number>(0);
+  const [adaptiveClicks, setAdaptiveClicks] = useState<number>(0);
   const [passiveStats, setPassiveStats] = useState({
     hovers: 0,
     focuses: 0,
@@ -63,8 +64,9 @@ export function useAdaptiveUI() {
   const [fittsSamples, setFittsSamples] = useState<FittsSample[]>([]);
   const [lastRunFeedback, setLastRunFeedback] = useState<TaskRunResult | null>(null);
 
-  const lastEnterTimeRef = useRef<number | null>(null);
+  const lastEnterPerfRef = useRef<number | null>(null);
   const lastClickPointRef = useRef<ClickPoint | null>(null);
+  const taskModeRef = useRef<UIMode>('adaptive');
   const taskStartTimeRef = useRef<number>(0);
   const taskClicksRef = useRef<number>(0);
   const taskErrorsRef = useRef<number>(0);
@@ -80,7 +82,6 @@ export function useAdaptiveUI() {
     }
   }, [engine]);
 
-  // Відновлення збережених результатів і навченого профілю після монтування
   useEffect(() => {
     try {
       const savedRuns = localStorage.getItem(STORAGE_RUNS_KEY);
@@ -102,18 +103,35 @@ export function useAdaptiveUI() {
     }
   }, [engine]);
 
-  const startTask = useCallback((taskId: string) => {
-    setActiveTaskId(taskId);
-    setCurrentStepIndex(0);
-    setLastRunFeedback(null);
-    taskStartTimeRef.current = performance.now();
-    taskClicksRef.current = 0;
-    taskErrorsRef.current = 0;
-    taskFittsRef.current = [];
-    taskHitsRef.current = 0;
-    taskMutationsRef.current = 0;
-    lastClickPointRef.current = null;
-  }, []);
+  // Безпечне перемикання режиму: блокується під час активного тесту і скидає часові/просторові рефи
+  const setMode = useCallback(
+    (nextMode: UIMode) => {
+      if (activeTaskId !== null) return;
+      setModeState(nextMode);
+      lastClickPointRef.current = null;
+      lastEnterPerfRef.current = null;
+    },
+    [activeTaskId]
+  );
+
+  const startTask = useCallback(
+    (taskId: string) => {
+      const nowPerf = performance.now();
+      taskModeRef.current = mode;
+      setActiveTaskId(taskId);
+      setCurrentStepIndex(0);
+      setLastRunFeedback(null);
+      taskStartTimeRef.current = nowPerf;
+      lastEnterPerfRef.current = nowPerf;
+      lastClickPointRef.current = null;
+      taskClicksRef.current = 0;
+      taskErrorsRef.current = 0;
+      taskFittsRef.current = [];
+      taskHitsRef.current = 0;
+      taskMutationsRef.current = 0;
+    },
+    [mode]
+  );
 
   const cancelTask = useCallback(() => {
     setActiveTaskId(null);
@@ -124,18 +142,21 @@ export function useAdaptiveUI() {
     (moduleId: string, event?: React.MouseEvent<HTMLElement>) => {
       const nowWall = Date.now();
       const nowPerf = performance.now();
+      const effectiveMode = activeTaskId ? taskModeRef.current : mode;
 
-      const dwellTimeMs = lastEnterTimeRef.current
-        ? nowWall - lastEnterTimeRef.current
-        : 0;
-      lastEnterTimeRef.current = nowWall;
+      // 1. Монотонний замір часу, проведеного в ПОПЕРЕДНЬОМУ модулі
+      const previousDwellTimeMs =
+        lastEnterPerfRef.current !== null ? nowPerf - lastEnterPerfRef.current : 0;
+      lastEnterPerfRef.current = nowPerf;
 
+      // 2. Замір наближеної метрики Фіттса (інтервал між кліками в межах одного режиму)
       let fittsSample: FittsSample | null = null;
       if (event) {
         const currPoint: ClickPoint = {
           x: event.clientX,
           y: event.clientY,
           timestamp: nowPerf,
+          mode: effectiveMode,
         };
         if (lastClickPointRef.current) {
           const rect = event.currentTarget.getBoundingClientRect();
@@ -144,7 +165,7 @@ export function useAdaptiveUI() {
             currPoint,
             rect,
             moduleId,
-            mode
+            effectiveMode
           );
           if (fittsSample) {
             setFittsSamples((prev) => [...prev.slice(-99), fittsSample!]);
@@ -159,30 +180,36 @@ export function useAdaptiveUI() {
       setActiveModuleId(moduleId);
       setTotalClicks((prev) => prev + 1);
 
-      const wasInQuickAccess = engine.getQuickAccessItems().includes(moduleId);
-      if (wasInQuickAccess) {
-        setSessionHits((prev) => prev + 1);
-      }
-
-      const patch = engine.recordInteraction(moduleId, dwellTimeMs);
-      if (patch) {
-        const domStart = performance.now();
-        setLastPatch(patch);
-        setQuickAccessIds(patch.nextItems);
-        setTotalMutations((prev) => prev + 1);
-        if (activeTaskId) {
-          taskMutationsRef.current += 1;
+      // 3. Ізоляція режимів: адаптивне ядро навчається ЛИШЕ в адаптивному режимі
+      let wasInQuickAccess = false;
+      if (effectiveMode === 'adaptive') {
+        setAdaptiveClicks((prev) => prev + 1);
+        wasInQuickAccess = engine.getQuickAccessItems().includes(moduleId);
+        if (wasInQuickAccess) {
+          setSessionHits((prev) => prev + 1);
         }
-        requestAnimationFrame(() => {
-          setLastDomLatencyMs(Number((performance.now() - domStart).toFixed(2)));
-        });
-      } else {
-        setQuickAccessIds(engine.getQuickAccessItems());
+
+        const patch = engine.recordInteraction(moduleId, previousDwellTimeMs);
+        if (patch) {
+          const uiStart = performance.now();
+          setLastPatch(patch);
+          setQuickAccessIds(patch.nextItems);
+          setTotalMutations((prev) => prev + 1);
+          if (activeTaskId) {
+            taskMutationsRef.current += 1;
+          }
+          requestAnimationFrame(() => {
+            setLastDomLatencyMs(Number((performance.now() - uiStart).toFixed(2)));
+          });
+        } else {
+          setQuickAccessIds(engine.getQuickAccessItems());
+        }
+
+        setRelevance(engine.computeRelevance(nowWall));
+        persistEngineState();
       }
 
-      setRelevance(engine.computeRelevance(nowWall));
-      persistEngineState();
-
+      // 4. Прогрес активного експериментального сценарію
       if (activeTaskId) {
         const task = EXPERIMENT_TASKS.find((t) => t.id === activeTaskId);
         if (task) {
@@ -190,34 +217,52 @@ export function useAdaptiveUI() {
           const expectedModuleId = task.steps[currentStepIndex];
 
           if (moduleId === expectedModuleId) {
-            if (wasInQuickAccess) {
+            if (effectiveMode === 'adaptive' && wasInQuickAccess) {
               taskHitsRef.current += 1;
             }
+
             const isLastStep = currentStepIndex === task.steps.length - 1;
             if (isLastStep) {
               const durationMs = performance.now() - taskStartTimeRef.current;
               const samples = taskFittsRef.current;
               const avgMT =
                 samples.length > 0
-                  ? samples.reduce((acc, s) => acc + s.movementTimeMs, 0) / samples.length
-                  : 0;
+                  ? Number(
+                      (
+                        samples.reduce((acc, s) => acc + s.movementTimeMs, 0) /
+                        samples.length
+                      ).toFixed(0)
+                    )
+                  : null;
               const avgIP =
                 samples.length > 0
-                  ? samples.reduce((acc, s) => acc + s.throughputBps, 0) / samples.length
-                  : 0;
+                  ? Number(
+                      (
+                        samples.reduce((acc, s) => acc + s.throughputBps, 0) /
+                        samples.length
+                      ).toFixed(3)
+                    )
+                  : null;
 
               const result: TaskRunResult = {
                 id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                 taskTitle: task.title,
-                mode,
+                mode: effectiveMode,
                 durationMs: Number(durationMs.toFixed(0)),
                 totalClicks: taskClicksRef.current,
                 errorClicks: taskErrorsRef.current,
                 errorRate: Number((taskErrorsRef.current / taskClicksRef.current).toFixed(3)),
-                avgMovementTimeMs: Number(avgMT.toFixed(0)),
-                avgThroughputBps: Number(avgIP.toFixed(3)),
-                hitRatePct: Number(((taskHitsRef.current / task.steps.length) * 100).toFixed(1)),
-                mutationCount: taskMutationsRef.current,
+                avgMovementTimeMs: avgMT,
+                avgThroughputBps: avgIP,
+                fittsSampleCount: samples.length,
+                ...(effectiveMode === 'adaptive'
+                  ? {
+                      hitRatePct: Number(
+                        ((taskHitsRef.current / task.steps.length) * 100).toFixed(1)
+                      ),
+                      mutationCount: taskMutationsRef.current,
+                    }
+                  : {}),
                 completedAt: new Date().toLocaleTimeString('uk-UA'),
               };
 
@@ -243,10 +288,12 @@ export function useAdaptiveUI() {
 
   const recordPassiveAttention = useCallback(
     (moduleId: string, signalType: 'hover' | 'focus', durationMs: number) => {
-      if (durationMs < 300) return;
+      const effectiveMode = activeTaskId ? taskModeRef.current : mode;
+      if (effectiveMode !== 'adaptive' || durationMs < 300) return;
 
       engine.recordAttentionSignal(moduleId, durationMs);
       setRelevance(engine.computeRelevance());
+      persistEngineState();
 
       const modTitle = CRM_MODULES.find((m) => m.id === moduleId)?.title ?? moduleId;
       setPassiveStats((prev) => ({
@@ -255,10 +302,9 @@ export function useAdaptiveUI() {
         lastSignal: `${signalType === 'hover' ? 'hover' : 'focus/blur'} → «${modTitle}» (${Math.round(durationMs)} мс)`,
       }));
     },
-    [engine]
+    [engine, mode, activeTaskId, persistEngineState]
   );
 
-  // Миттєве завантаження демо-профілю для демонстрації на захисті
   const loadDemoProfile = useCallback(
     (profileId: string) => {
       const profile = DEMO_PROFILES.find((p) => p.id === profileId);
@@ -288,7 +334,7 @@ export function useAdaptiveUI() {
       const updated = engine.getConfig();
       setEngineConfig(updated);
       if (partial.sensitivityThreshold !== undefined) {
-        setSensitivity(partial.sensitivityThreshold);
+        setSensitivity(updated.sensitivityThreshold);
       }
       setRelevance(engine.computeRelevance());
     },
@@ -339,23 +385,24 @@ export function useAdaptiveUI() {
     setLastPatch(null);
     setLastDomLatencyMs(null);
     setTotalClicks(0);
-    setActiveModuleId('dashboard');
-    setActiveTaskId(null);
-    setCurrentStepIndex(0);
+    setAdaptiveClicks(0);
     setTotalMutations(0);
     setSessionHits(0);
-    lastEnterTimeRef.current = null;
-    lastClickPointRef.current = null;
-    localStorage.removeItem(STORAGE_ENGINE_KEY);
     setPassiveStats({
       hovers: 0,
       focuses: 0,
       lastSignal: 'Очікування подій DOM...',
     });
+    setActiveModuleId('dashboard');
+    setActiveTaskId(null);
+    setCurrentStepIndex(0);
+    lastEnterPerfRef.current = null;
+    lastClickPointRef.current = null;
+    localStorage.removeItem(STORAGE_ENGINE_KEY);
   }, [engine]);
 
   const sessionHitRatePct =
-    totalClicks > 0 ? Number(((sessionHits / totalClicks) * 100).toFixed(1)) : 0;
+    adaptiveClicks > 0 ? Number(((sessionHits / adaptiveClicks) * 100).toFixed(1)) : 0;
 
   return {
     mode,
@@ -369,16 +416,17 @@ export function useAdaptiveUI() {
     lastDomLatencyMs,
     sensitivity,
     totalClicks,
+    totalMutations,
+    sessionHitRatePct,
+    passiveStats,
     activeTaskId,
     currentStepIndex,
     completedRuns,
     susResults,
     fittsSamples,
     lastRunFeedback,
-    totalMutations,
-    sessionHits,
-    sessionHitRatePct,
     selectModule,
+    recordPassiveAttention,
     loadDemoProfile,
     startTask,
     cancelTask,
@@ -388,7 +436,5 @@ export function useAdaptiveUI() {
     rollback,
     reset,
     getMatrixSnapshot: () => engine.getTransitionMatrixSnapshot(),
-    passiveStats,
-    recordPassiveAttention,
   };
 }
